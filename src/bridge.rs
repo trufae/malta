@@ -1589,6 +1589,13 @@ impl Bridge {
                 .event(room, event)
                 .await?
                 .context("the Matrix room key for the edited attachment is unavailable")?;
+            // The homeserver supplies this event. Only copy Malta's own original, decrypted in encrypted rooms.
+            ensure!(
+                original.event_id == event
+                    && original.sender == self.matrix.user
+                    && (!encrypted || original.decrypted),
+                "the Matrix original of the edited attachment failed verification"
+            );
             if original.kind != "m.room.message" {
                 return Ok(());
             }
