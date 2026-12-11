@@ -851,10 +851,12 @@ impl Matrix {
 
     /// A room event, decrypted in encrypted rooms. None while its room key is missing.
     pub async fn event(&self, room: &str, id: &str) -> Result<Option<Event>> {
-        let event: Event = self
+        let mut event: Event = self
             .get(&["rooms", room, "event", id])
             .await
             .context("read Matrix event")?;
+        // The homeserver could send this flag. Only decrypt() may set it.
+        event.decrypted = false;
         if event.kind == "m.room.encrypted" {
             return self.decrypt(room, &event).await;
         }
