@@ -486,9 +486,17 @@ impl Bridge {
                         Some(key) => self.store.state.routes[&key].peer,
                         None => self.store.state.owner.as_ref().map(|owner| owner.peer),
                     };
-                    let expected = match peer {
-                        Some(peer) => is_peer(peer, &message),
-                        None => shortcut.is_some() && message.view_type == "Text",
+                    let expected = match (peer, shortcut) {
+                        (Some(peer), _) => is_peer(peer, &message),
+                        // Verify the owner before downloading anything from an unlinked chat.
+                        (None, Some(key)) if message.from_id > 9 && !message.is_info => {
+                            let peer = Peer {
+                                chat: message.chat_id,
+                                contact: message.from_id,
+                            };
+                            self.link_owner(key, account, peer).await?
+                        }
+                        (None, _) => false,
                     };
                     if expected && message.from_id > 9 && !message.is_info {
                         if message.download_state == "InProgress" {
