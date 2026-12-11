@@ -519,14 +519,16 @@ impl Bridge {
     }
 
     async fn handle_control(&mut self, account: u32, message: &Message) -> Result<()> {
-        if message.view_type != "Text" {
-            return Ok(());
-        }
-        let reply = match self.command(&message.text).await {
-            Ok(reply) => reply,
-            Err(err) => {
-                self.report("control command failed", Err(err))?;
-                "The command failed. Check Malta’s terminal output and try again.".to_owned()
+        // Attachments are read by their caption.
+        let reply = if message.text.trim().is_empty() {
+            "Malta reads commands from text. Send /help for the list of commands.".to_owned()
+        } else {
+            match self.command(&message.text).await {
+                Ok(reply) => reply,
+                Err(err) => {
+                    self.report("control command failed", Err(err))?;
+                    "The command failed. Check Malta’s terminal output and try again.".to_owned()
+                }
             }
         };
         self.delta
