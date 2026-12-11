@@ -170,6 +170,30 @@ impl Event {
         ))
     }
 
+    /// The target and new content of an `m.replace` edit of a text or media message.
+    pub fn replacement(&self) -> Option<(&str, &Value)> {
+        let relation = &self.content["m.relates_to"];
+        let new = &self.content["m.new_content"];
+        if relation["rel_type"] != "m.replace"
+            || !matches!(
+                text_field(new, "msgtype"),
+                Some(
+                    "m.text"
+                        | "m.notice"
+                        | "m.emote"
+                        | "m.image"
+                        | "m.video"
+                        | "m.audio"
+                        | "m.file"
+                )
+            )
+        {
+            return None;
+        }
+        text_field(new, "body")?;
+        Some((text_field(relation, "event_id")?, new))
+    }
+
     pub fn redacted_event(&self) -> Option<&str> {
         // Only a wire redaction has been authorized by the homeserver.
         if self.decrypted || self.kind != "m.room.redaction" {
@@ -825,6 +849,18 @@ impl Matrix {
         Event::from_sdk(event).map(Some)
     }
 
+    /// A room event, decrypted in encrypted rooms. None while its room key is missing.
+    pub async fn event(&self, room: &str, id: &str) -> Result<Option<Event>> {
+        let event: Event = self
+            .get(&["rooms", room, "event", id])
+            .await
+            .context("read Matrix event")?;
+        if event.kind == "m.room.encrypted" {
+            return self.decrypt(room, &event).await;
+        }
+        Ok(Some(event))
+    }
+
     async fn device_room(&self, room: &str) -> Result<matrix_sdk::Room> {
         let id = MatrixRoomId::parse(room)?;
         let device = self
@@ -1113,6 +1149,30 @@ mod tests {
         reply.content["m.relates_to"]["rel_type"] = json!("m.thread");
         reply.content["m.relates_to"]["is_falling_back"] = json!(true);
         assert_eq!(reply.reply_target(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_matrix_edit_selects_the_original_and_its_new_text() -> Result<()> {
+        let mut edit: Event = serde_json::from_value(json!({
+            "type": "m.room.message", "event_id": "$edit", "sender": "@me:example.org",
+            "content": {
+                "msgtype": "m.text", "body": "* fixed",
+                "m.new_content": {"msgtype": "m.text", "body": "fixed"},
+                "m.relates_to": {"rel_type": "m.replace", "event_id": "$original"}
+            }
+        }))?;
+        assert_eq!(
+            edit.replacement(),
+            Some(("$original", &json!({"msgtype": "m.text", "body": "fixed"})))
+        );
+        edit.content["m.new_content"]["msgtype"] = json!("m.image");
+        assert!(edit.replacement().is_some());
+        edit.content["m.new_content"]["msgtype"] = json!("m.location");
+        assert_eq!(edit.replacement(), None);
+        edit.content["m.new_content"]["msgtype"] = json!("m.text");
+        edit.content["m.relates_to"]["rel_type"] = json!("m.annotation");
+        assert_eq!(edit.replacement(), None);
         Ok(())
     }
 

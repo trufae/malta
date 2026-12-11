@@ -2,11 +2,11 @@
 
 Use the stable ID to refer to a task, for example [MALTA-001](#malta-001). Keep the ID when a task moves or its title changes.
 
-Malta already forwards text, attachments, individual stickers, linked replies, reactions, and deletions of forwarded copies. It syncs public Matrix read receipts for the main timeline and supports encrypted Matrix rooms. [Current bridge behavior](doc/operations.md#messages-and-privacy)
+Malta already forwards text, attachments, individual stickers, linked replies, reactions, text edits, and deletions of forwarded copies. It syncs public Matrix read receipts for the main timeline and supports encrypted Matrix rooms. [Current bridge behavior](doc/operations.md#messages-and-privacy)
 
 ## Everyday messaging
 
-- [ ] <a name="malta-001"></a> **MALTA-001 · Message edits.** Update a linked copy when its original text is edited in Matrix or Delta Chat.
+- [x] <a name="malta-001"></a> **MALTA-001 · Message edits.** Update a linked copy when its original text is edited in Matrix or Delta Chat.
 - [ ] <a name="malta-002"></a> **MALTA-002 · Voice notes.** Preserve voice-note metadata and duration so recordings open as native voice messages where the receiving app supports them.
 - [ ] <a name="malta-003"></a> **MALTA-003 · Rich text.** Preserve formatting such as emphasis, code, and links across the two message formats.
 - [ ] <a name="malta-004"></a> **MALTA-004 · Mentions.** Map mentions when the same person can be identified on both sides and preserve the receiving app's notification behavior.

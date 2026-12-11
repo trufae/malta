@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use qrcode::{QrCode, render::unicode::Dense1x2};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::{Builder, NamedTempFile};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
@@ -367,7 +368,7 @@ impl Bridge {
                 queued |= route.pending_delta_updates.insert(change.message);
             }
         }
-        for (account, chat, message) in events.reads {
+        for (account, chat, message) in events.updates {
             if let Some(route) = self.store.state.routes.values_mut().find(|route| {
                 route.account == Some(account)
                     && route.closing.is_none()
@@ -1166,6 +1167,15 @@ impl Bridge {
                         )
                         .await?;
                     }
+                    "m.room.message"
+                        if (!room.encrypted || event.decrypted)
+                            && event.replacement().is_some() =>
+                    {
+                        let result = self
+                            .apply_matrix_edit(shortcut, account, &event, sender)
+                            .await;
+                        self.report("Matrix edit", result)?;
+                    }
                     "m.room.message" | "m.sticker"
                         if (!room.encrypted || event.decrypted)
                             && !route.messages.contains_key(&event.event_id) =>
@@ -1184,13 +1194,15 @@ impl Bridge {
                             .send_delta_message(account, peer.chat, &event, sender, reply_to)
                             .await?
                         {
+                            let mut link = LinkedMessage::new(id, origin);
+                            link.sender = Some(event.sender.clone());
                             self.store
                                 .state
                                 .routes
                                 .get_mut(&shortcut)
                                 .context("chat missing")?
                                 .messages
-                                .insert(event.event_id, LinkedMessage::new(id, origin));
+                                .insert(event.event_id, link);
                         }
                     }
                     "m.reaction" => {
@@ -1213,7 +1225,7 @@ impl Bridge {
                     "Matrix chat {shortcut} is waiting for room keys. To verify the Malta device, start verification in Element and use /verify in Malta’s terminal. Use --matrix-recover to restore backed-up keys."
                 );
             }
-            self.deliver_delta_updates(shortcut, account, peer, &room_id)
+            self.deliver_delta_updates(shortcut, account, peer, &room_id, room.encrypted)
                 .await?;
         }
         Ok(())
@@ -1246,7 +1258,7 @@ impl Bridge {
             if result.is_ok() {
                 route.mark_message_redacted(&target);
                 self.store.save()?;
-            } else if result.as_ref().is_err_and(|error| matrix::forbidden(error)) {
+            } else if result.as_ref().is_err_and(matrix::forbidden) {
                 route.pending_delta_deletions.remove(&target);
                 self.store.save()?;
             }
@@ -1451,6 +1463,7 @@ impl Bridge {
         account: u32,
         peer: Peer,
         room: &str,
+        encrypted: bool,
     ) -> Result<()> {
         let route = &self.store.state.routes[&shortcut];
         let ids = route
@@ -1493,7 +1506,10 @@ impl Bridge {
                     let read = self
                         .sync_delta_read(shortcut, account, peer, &matrix_id, &message)
                         .await;
-                    reaction.and(read)
+                    let edit = self
+                        .sync_delta_edit(shortcut, room, encrypted, &matrix_id, &message)
+                        .await;
+                    reaction.and(read).and(edit)
                 }
                 (Some(_), MessageResult::LoadingError { error })
                     if error != "Message does not exist" =>
@@ -1548,6 +1564,106 @@ impl Bridge {
             .reads
             .delta_read_through = message.id;
         self.store.save()
+    }
+
+    async fn sync_delta_edit(
+        &mut self,
+        shortcut: u32,
+        room: &str,
+        encrypted: bool,
+        event: &str,
+        message: &Message,
+    ) -> Result<()> {
+        let link = &self.store.state.routes[&shortcut].messages[event];
+        let hash = format!("{:x}", Sha256::digest(&message.text));
+        if !message.is_edited
+            || !matches!(link.origin, Some(MessageOrigin::Delta))
+            || link.delta_edit.as_ref() == Some(&hash)
+        {
+            return Ok(());
+        }
+        let new = if message.file.is_some() {
+            // A Matrix caption edit repeats the whole media content.
+            let original = self
+                .matrix
+                .event(room, event)
+                .await?
+                .context("the Matrix room key for the edited attachment is unavailable")?;
+            if original.kind != "m.room.message" {
+                return Ok(());
+            }
+            let mut content = original.content;
+            let fields = content.as_object_mut().context("invalid Matrix content")?;
+            fields.remove("m.relates_to");
+            let body = if message.text.is_empty() {
+                text_field(&content, "filename")
+                    .unwrap_or("attachment")
+                    .to_owned()
+            } else {
+                message.text.clone()
+            };
+            content["body"] = json!(body);
+            content
+        } else {
+            json!({"msgtype": "m.text", "body": message.text})
+        };
+        let mut content = new.clone();
+        content["body"] = json!(format!("* {}", new["body"].as_str().unwrap_or_default()));
+        content["m.new_content"] = new;
+        content["m.relates_to"] = json!({"rel_type": "m.replace", "event_id": event});
+        // One transaction per edited text keeps retries idempotent.
+        let txn = format!("{}edit-{}-{}", self.txn_prefix(), message.id, &hash[..16]);
+        let id = self
+            .matrix
+            .send(room, encrypted, &txn, "m.room.message", &content)
+            .await?;
+        let route = self
+            .store
+            .state
+            .routes
+            .get_mut(&shortcut)
+            .context("chat missing")?;
+        route.remember_matrix_echo(id);
+        route
+            .messages
+            .get_mut(event)
+            .context("edit target missing")?
+            .delta_edit = Some(hash);
+        self.store.save()
+    }
+
+    async fn apply_matrix_edit(
+        &mut self,
+        shortcut: u32,
+        account: u32,
+        event: &Event,
+        sender: Option<&str>,
+    ) -> Result<()> {
+        let Some((target, new)) = event.replacement() else {
+            return Ok(());
+        };
+        // Homeservers don't check who sends an edit. Only the original Matrix sender may edit.
+        // Delta originals have no sender, so Matrix edits of their copies stay on Matrix.
+        let Some(link) = self.store.state.routes[&shortcut]
+            .messages
+            .get(target)
+            .filter(|link| !link.redacted && link.sender.as_deref() == Some(event.sender.as_str()))
+        else {
+            return Ok(());
+        };
+        // Match the caption rule in send_delta_message: a body equal to the file name is no caption.
+        let body = text_field(new, "body").unwrap_or_default();
+        let text_message = matches!(
+            text_field(new, "msgtype"),
+            Some("m.text" | "m.notice" | "m.emote")
+        );
+        let text = if !text_message && text_field(new, "filename").unwrap_or(body) == body {
+            sender.unwrap_or_default().to_owned()
+        } else {
+            let prefix = sender.map_or_else(String::new, |name| format!("{name}: "));
+            format!("{prefix}{body}")
+        };
+        self.delta.edit(account, link.delta_id, &text).await
     }
 
     async fn sync_delta_reaction(

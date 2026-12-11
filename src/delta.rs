@@ -38,6 +38,7 @@ pub struct Message {
     pub show_padlock: bool,
     pub view_type: String,
     pub download_state: String,
+    pub is_edited: bool,
     pub file: Option<String>,
     pub file_name: Option<String>,
     pub file_mime: Option<String>,
@@ -95,7 +96,8 @@ impl Reactions {
 pub struct DeltaEvents {
     pub invites: VecDeque<(u32, u32, u32)>,
     pub reactions: Vec<ReactionChange>,
-    pub reads: Vec<(u32, u32, u32)>,
+    // Read receipts and other changes to existing messages.
+    pub updates: Vec<(u32, u32, u32)>,
     pub deletions: Vec<(u32, u32, u32)>,
 }
 
@@ -140,6 +142,8 @@ enum EventKind {
     MsgRead { chat_id: u32, msg_id: u32 },
     #[serde(rename_all = "camelCase")]
     MsgReadCountChanged { chat_id: u32, msg_id: u32 },
+    #[serde(rename_all = "camelCase")]
+    MsgsChanged { chat_id: u32, msg_id: u32 },
     #[serde(rename_all = "camelCase")]
     MsgDeleted { chat_id: u32, msg_id: u32 },
     #[serde(other)]
@@ -264,7 +268,15 @@ impl Delta {
                 }
                 EventKind::MsgRead { chat_id, msg_id }
                 | EventKind::MsgReadCountChanged { chat_id, msg_id } => {
-                    self.events.reads.push((event.context_id, chat_id, msg_id));
+                    self.events
+                        .updates
+                        .push((event.context_id, chat_id, msg_id));
+                }
+                // Core reports received edits this way. Zero IDs mean "several changed".
+                EventKind::MsgsChanged { chat_id, msg_id } if chat_id > 0 && msg_id > 0 => {
+                    self.events
+                        .updates
+                        .push((event.context_id, chat_id, msg_id));
                 }
                 EventKind::MsgDeleted { chat_id, msg_id } => {
                     self.events
@@ -346,6 +358,11 @@ impl Delta {
 
     pub async fn send_message(&mut self, account: u32, chat: u32, data: Value) -> Result<u32> {
         self.call("send_msg", json!([account, chat, data])).await
+    }
+
+    pub async fn edit(&mut self, account: u32, id: u32, text: &str) -> Result<()> {
+        self.call("send_edit_request", json!([account, id, text]))
+            .await
     }
 
     pub async fn delete_for_everyone(&mut self, account: u32, id: u32) -> Result<()> {
@@ -577,6 +594,29 @@ mod tests {
             bail!("expected the saved reply");
         };
         assert_eq!(reply.reply_target(), Some(msg_id));
+        delta.edit(account, reply_id, "edited reply").await?;
+        let edited = delta.messages_by_ids(account, vec![reply_id]).await?;
+        let [(_, MessageResult::Message(edited))] = edited.as_slice() else {
+            bail!("expected the edited reply");
+        };
+        assert!(edited.is_edited);
+        assert_eq!(edited.text, "edited reply");
+        let attachment = dir.path().join("note.txt");
+        std::fs::write(&attachment, "attachment")?;
+        let file_id = delta
+            .send_message(
+                account,
+                chat,
+                json!({"text": "caption", "file": attachment}),
+            )
+            .await?;
+        delta.edit(account, file_id, "new caption").await?;
+        let edited = delta.messages_by_ids(account, vec![file_id]).await?;
+        let [(_, MessageResult::Message(edited))] = edited.as_slice() else {
+            bail!("expected the edited attachment");
+        };
+        assert!(edited.is_edited && edited.file.is_some());
+        assert_eq!(edited.text, "new caption");
         delta.delete_for_everyone(account, reply_id).await?;
         let deleted = delta.messages_by_ids(account, vec![reply_id]).await?;
         assert!(matches!(

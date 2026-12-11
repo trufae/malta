@@ -142,6 +142,12 @@ pub struct LinkedMessage {
     pub matrix_reactions: Vec<MatrixReaction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirrored_delta_reaction: Option<MirroredReaction>,
+    // The Matrix sender, so only they can edit the Delta copy. Absent for Delta originals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
+    // SHA-256 of the last Delta text Malta sent to Matrix as an edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_edit: Option<String>,
 }
 
 impl LinkedMessage {
@@ -154,6 +160,8 @@ impl LinkedMessage {
             redacted: false,
             matrix_reactions: Vec::new(),
             mirrored_delta_reaction: None,
+            sender: None,
+            delta_edit: None,
         }
     }
 }
